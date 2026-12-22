@@ -1,0 +1,267 @@
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Binance Triangle Scanner</title>
+<style>
+body{margin:0;padding:16px;background:#101827;color:#fff;font-family:Arial,sans-serif}
+main{max-width:1000px;margin:auto}
+h2{color:#f0b90b}
+.panel{background:#1c293b;padding:15px;border-radius:12px;margin:14px 0}
+label{display:block;color:#b9c5d5;margin:10px 0 5px}
+input,select,button{width:100%;padding:12px;border:0;border-radius:7px;margin-bottom:8px;box-sizing:border-box}
+input,select{background:#101827;color:white}
+button{background:#f0b90b;font-weight:bold;font-size:16px}
+.status{color:#b9c5d5;font-size:14px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:10px 6px;border-bottom:1px solid #35445a;text-align:left}
+th{color:#f0b90b}
+.wrap{overflow-x:auto}
+.green{color:#35d39a}.red{color:#ff7185}
+</style>
+</head>
+<body>
+<main>
+<h2>Треугольный арбитраж Binance Spot</h2>
+<p>Поиск потенциально прибыльных обменов между тремя торговыми парами.</p>
+
+<div class="panel">
+<label>Стартовый актив</label>
+<select id="asset">
+<option>USDT</option>
+<option>BTC</option>
+<option>ETH</option>
+<option>BNB</option>
+</select>
+
+<label>Начальная сумма</label>
+<input id="amount" type="number" value="14" min="0.000001">
+
+<label>Комиссия за одну сделку (%)</label>
+<input id="fee" type="number" value="0.1" min="0" max="10" step="0.01">
+
+<label>Минимальная прибыль (%)</label>
+<input id="minimum" type="number" value="0" step="0.01">
+
+<button id="start">ЗАПУСТИТЬ СКАНЕР</button>
+<p class="status" id="status">Ожидание запуска...</p>
+</div>
+
+<div class="panel">
+<p>Проверено циклов: <b id="count">—</b></p>
+<p>Потенциально прибыльных: <b id="found">—</b></p>
+<p>Последнее обновление: <b id="updated">—</b></p>
+</div>
+
+<div class="panel">
+<h3>Результаты сканирования</h3>
+<div class="wrap">
+<table>
+<thead>
+<tr>
+<th>Маршрут</th>
+<th>Итог</th>
+<th>Прибыль</th>
+</tr>
+</thead>
+<tbody id="results">
+<tr><td colspan="3">Запусти сканер.</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+
+<div class="panel status">
+<b>Важно:</b> это аналитический сканер. Он не совершает сделки.
+Расчёты используют лучшие цены покупки и продажи, но не учитывают
+полностью глубину стакана, проскальзывание и ограничения размера ордера.
+Положительная цифра не гарантирует реальную прибыль.
+</div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const API = "https://api.binance.com";
+let markets = [];
+let timer = null;
+let busy = false;
+
+async function getData(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error("Ошибка Binance: " + response.status);
+  return response.json();
+}
+
+function exchange(amount, from, to, book, fee) {
+  const direct = book.get(from + to);
+
+  if (direct) {
+    return amount * Number(direct.bid) * (1 - fee);
+  }
+
+  const inverse = book.get(to + from);
+
+  if (inverse) {
+    return amount / Number(inverse.ask) * (1 - fee);
+  }
+
+  return null;
+}
+
+function findCycles(asset, book) {
+  const graph = new Map();
+
+  function connect(a, b) {
+    if (!graph.has(a)) graph.set(a, new Set());
+    graph.get(a).add(b);
+  }
+
+  for (const market of markets) {
+    if (!book.has(market.symbol)) continue;
+    connect(market.baseAsset, market.quoteAsset);
+    connect(market.quoteAsset, market.baseAsset);
+  }
+
+  const cycles = [];
+  const seen = new Set();
+  const first = graph.get(asset) || [];
+
+  for (const b of first) {
+    for (const c of graph.get(b) || []) {
+      if (c === asset || c === b) continue;
+      if (!(graph.get(c) || new Set()).has(asset)) continue;
+
+      const key = [asset, b, c].sort().join("|");
+
+      if (!seen.has(key)) {
+        seen.add(key);
+        cycles.push([asset, b, c]);
+      }
+    }
+  }
+
+  return cycles;
+}
+
+function calculate(cycle, amount, book, fee) {
+  const [a, b, c] = cycle;
+
+  const first = exchange(amount, a, b, book, fee);
+  if (first === null) return null;
+
+  const second = exchange(first, b, c, book, fee);
+  if (second === null) return null;
+
+  const third = exchange(second, c, a, book, fee);
+  if (third === null) return null;
+
+  return third;
+}
+
+async function scan() {
+  if (busy) return;
+  busy = true;
+
+  try {
+    const asset = $("asset").value;
+    const amount = Number($("amount").value);
+    const fee = Number($("fee").value) / 100;
+    const minimum = Number($("minimum").value);
+
+    if (amount <= 0 || fee < 0 || fee >= 1) {
+      throw new Error("Проверь сумму и комиссию.");
+    }
+
+    $("status").textContent = "Получаю котировки Binance...";
+
+    const tickers = await getData(API + "/api/v3/ticker/bookTicker");
+
+    const book = new Map(
+      tickers.map(item => [item.symbol, item])
+    );
+
+    const cycles = findCycles(asset, book);
+    const results = [];
+
+    for (const cycle of cycles) {
+      for (const route of [
+        cycle,
+        [cycle[0], cycle[2], cycle[1]]
+      ]) {
+        const finalAmount = calculate(route, amount, book, fee);
+
+        if (finalAmount === null) continue;
+
+        const profit = (finalAmount / amount - 1) * 100;
+
+        results.push({
+          route: [...route, asset].join(" → "),
+          finalAmount,
+          profit
+        });
+      }
+    }
+
+    results.sort((a, b) => b.profit - a.profit);
+
+    const profitable = results.filter(
+      item => item.profit >= minimum
+    );
+
+    $("count").textContent = results.length;
+    $("found").textContent = profitable.length;
+    $("updated").textContent =
+      new Date().toLocaleTimeString("ru-RU");
+
+    $("results").innerHTML = profitable.slice(0, 100).map(item => `
+      <tr>
+        <td>${item.route}</td>
+        <td>${item.finalAmount.toPrecision(8)} ${asset}</td>
+        <td class="${item.profit >= 0 ? "green" : "red"}">
+          ${item.profit >= 0 ? "+" : ""}
+          ${item.profit.toFixed(4)}%
+        </td>
+      </tr>
+    `).join("") || `
+      <tr><td colspan="3">Подходящих циклов сейчас нет.</td></tr>
+    `;
+
+    $("status").textContent =
+      "Сканирование работает. Котировки получены.";
+  } catch (error) {
+    $("status").textContent =
+      "Ошибка: " + error.message;
+  } finally {
+    busy = false;
+  }
+}
+
+async function start() {
+  if (timer) clearInterval(timer);
+
+  try {
+    $("status").textContent =
+      "Загружаю список торговых пар...";
+
+    const info = await getData(API + "/api/v3/exchangeInfo");
+
+    markets = info.symbols.filter(item =>
+      item.status === "TRADING" &&
+      item.isSpotTradingAllowed !== false
+    );
+
+    await scan();
+
+    timer = setInterval(scan, 5000);
+  } catch (error) {
+    $("status").textContent =
+      "Не удалось подключиться: " + error.message;
+  }
+}
+
+$("start").addEventListener("click", start);
+</script>
+</body>
+</html>
